@@ -1,0 +1,104 @@
+{
+  "name": "web-billiards-server",
+  "version": "1.0.0",
+  "main": "index.js",
+  "scripts": {
+    "start": "node index.js"
+  },
+  "dependencies": {
+    "express": "^4.18.2",
+    "socket.io": "^4.7.2",
+    "cors": "^2.8.5"
+  },
+  "type": "module"
+}
+import express from "express";
+import http from "http";
+import { Server } from "socket.io";
+import cors from "cors";
+
+const app = express();
+app.use(cors());
+const server = http.createServer(app);
+const io = new Server(server, { cors:{ origin:"*" } });
+
+const PORT = process.env.PORT || 3000;
+
+// ルーム管理
+const rooms = {};
+let waitingPlayer = null;
+
+// 物理演算関数（簡易）
+function updateBallPhysics(ball){
+  // 摩擦
+  ball.vx *= 0.98;
+  ball.vy *= 0.98;
+  ball.x += ball.vx;
+  ball.z += ball.vy;
+  // 壁反射
+  if(ball.x<-12+0.5 || ball.x>12-0.5) ball.vx*=-1;
+  if(ball.z<-6+0.5 || ball.z>6-0.5) ball.vy*=-1;
+  return ball;
+}
+
+io.on("connection",(socket)=>{
+  console.log("Connected",socket.id);
+
+  // マッチング
+  if(!waitingPlayer){
+    waitingPlayer = socket;
+    socket.emit("status",{msg:"Waiting for opponent..."});
+  }else{
+    const roomId = `${waitingPlayer.id}_${socket.id}`;
+    rooms[roomId] = {
+      players:[waitingPlayer,socket],
+      balls:{
+        cue:{x:-8,z:0,vx:0,vy:0},
+        oppCue:{x:8,z:0,vx:0,vy:0},
+        redBalls:[{x:6,z:0,vx:0,vy:0},{x:6.5,z:0.5,vx:0,vy:0}]
+      },
+      turn:1,
+      scores:[0,0]
+    };
+    waitingPlayer.join(roomId);
+    socket.join(roomId);
+    io.to(roomId).emit("start",{roomId});
+    waitingPlayer = null;
+  }
+
+  // ショット受信
+  socket.on("shot",(data)=>{
+    const room = rooms[data.roomId];
+    if(!room) return;
+    // サーバー権威でボール速度を決定
+    room.balls.cue.vx = data.vx;
+    room.balls.cue.vy = data.vy;
+    io.to(data.roomId).emit("state",room.balls);
+  });
+
+  // リセット
+  socket.on("reset",(roomId)=>{
+    const room = rooms[roomId];
+    if(!room) return;
+    room.balls.cue={x:-8,z:0,vx:0,vy:0};
+    room.balls.oppCue={x:8,z:0,vx:0,vy:0};
+    room.turn=1;
+    room.scores=[0,0];
+    io.to(roomId).emit("state",room.balls);
+  });
+
+  // 自動物理更新（30fps）
+  setInterval(()=>{
+    for(const r in rooms){
+      const room = rooms[r];
+      room.balls.cue = updateBallPhysics(room.balls.cue);
+      room.balls.oppCue = updateBallPhysics(room.balls.oppCue);
+      room.balls.redBalls = room.balls.redBalls.map(updateBallPhysics);
+      io.to(r).emit("state",room.balls);
+    }
+  },33);
+
+  socket.on("disconnect",()=>{console.log("Disconnected",socket.id)});
+});
+
+server.listen(PORT,()=>console.log("Server running on",PORT));
